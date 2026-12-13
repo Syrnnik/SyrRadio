@@ -14,12 +14,16 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 /** HTTP-клиент к bridge. Все методы асинхронные и не трогают состояние игры. */
 final class BridgeClient {
-    record Meta(String source, String title, String artist, long durationMs) {}
+    record Meta(String url, String source, String title, String artist, long durationMs) {}
+
+    record Resolved(String collectionTitle, List<Meta> tracks, int skipped) {}
 
     record Audio(byte[] data, long durationMs) {}
 
@@ -37,16 +41,28 @@ final class BridgeClient {
         .connectTimeout(Duration.ofSeconds(5))
         .build();
 
-    CompletableFuture<Meta> resolve(String url) {
-        return post("/resolve", url, Duration.ofSeconds(60), HttpResponse.BodyHandlers.ofString())
+    CompletableFuture<Resolved> resolve(String url) {
+        JsonObject body = new JsonObject();
+        body.addProperty("url", url);
+        body.addProperty("collections", true);
+        return send("/resolve", body, Duration.ofSeconds(60), HttpResponse.BodyHandlers.ofString())
             .thenApply(resp -> {
                 JsonObject o = JsonParser.parseString(resp.body()).getAsJsonObject();
-                return new Meta(
-                    str(o, "source"),
-                    str(o, "title"),
-                    str(o, "artist"),
-                    o.has("duration_ms") ? o.get("duration_ms").getAsLong() : 0);
+                if (!o.has("tracks")) {
+                    return new Resolved(null, List.of(meta(url, o)), 0);
+                }
+                List<Meta> tracks = new ArrayList<>();
+                for (var item : o.getAsJsonArray("tracks")) {
+                    JsonObject entry = item.getAsJsonObject();
+                    tracks.add(meta(str(entry, "page_url"), entry));
+                }
+                return new Resolved(str(o, "title"), tracks, o.has("skipped") ? o.get("skipped").getAsInt() : 0);
             });
+    }
+
+    private static Meta meta(String url, JsonObject o) {
+        return new Meta(url, str(o, "source"), str(o, "title"), str(o, "artist"),
+            o.has("duration_ms") ? o.get("duration_ms").getAsLong() : 0);
     }
 
     CompletableFuture<Audio> audio(String url) {

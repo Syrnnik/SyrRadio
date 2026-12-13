@@ -12,17 +12,21 @@ import re
 import threading
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from yandex_music import Client
 from yandex_music.exceptions import YandexMusicError
 
-from .base import Candidate, Source, SourceError
+from .base import Candidate, Collection, Source, SourceError
 
 log = logging.getLogger(__name__)
 
 # music.yandex.ru/album/123/track/456, music.yandex.com/track/456 и т.п.
-TRACK_URL = re.compile(r"music\.yandex\.[a-z]+/(?:album/(\d+)/)?track/(\d+)", re.IGNORECASE)
-ANY_URL = re.compile(r"music\.yandex\.[a-z]+/", re.IGNORECASE)
+TRACK_URL = re.compile(r"/(?:album/(\d+)/)?track/(\d+)/?$")
+ALBUM_PATH = re.compile(r"/album/(\d+)/?$")
+USER_PLAYLIST_PATH = re.compile(r"/users/([\w.-]+)/playlists/(\d+)/?$")
+PLAYLIST_PATH = re.compile(r"/playlists/([0-9a-fA-F-]{36})/?$")
+ANY_URL = re.compile(r"^https?://music\.yandex\.[a-z]+/", re.IGNORECASE)
 
 
 class YandexSource(Source):
@@ -48,14 +52,12 @@ class YandexSource(Source):
             return self._client
 
     def matches(self, url: str) -> bool:
-        # Ловим весь домен, чтобы на альбом или плейлист ответить понятной
-        # ошибкой, а не отдать ссылку yt-dlp.
         return bool(ANY_URL.search(url))
 
     def resolve_url(self, url: str) -> Candidate:
-        m = TRACK_URL.search(url)
+        m = TRACK_URL.fullmatch(urlsplit(url).path)
         if not m:
-            raise SourceError("Яндекс Музыка: пока поддерживаются только ссылки на отдельные треки", 400)
+            raise SourceError("Яндекс Музыка: нужна ссылка на отдельный трек", 400)
         album_id, track_id = m.group(1), m.group(2)
         key = f"{track_id}:{album_id}" if album_id else track_id
         try:
@@ -65,6 +67,45 @@ class YandexSource(Source):
         if not tracks:
             raise SourceError("Яндекс Музыка: трек не найден", 404)
         return self._candidate(tracks[0])
+
+    def resolve_collection(self, url: str, limit: int) -> Candidate | Collection:
+        path = urlsplit(url).path
+        try:
+            if album_id := ALBUM_PATH.fullmatch(path):
+                album = self._api().albums_with_tracks(album_id[1])
+                if not album:
+                    raise SourceError("Яндекс Музыка: альбом не найден", 404)
+                tracks = [track for volume in (album.volumes or []) for track in volume]
+                return self._collection(album.title, tracks, limit)
+
+            if user_playlist := USER_PLAYLIST_PATH.fullmatch(path):
+                playlist = self._api().users_playlists(user_playlist[2], user_id=user_playlist[1])
+            elif playlist_id := PLAYLIST_PATH.fullmatch(path):
+                playlist = self._api().playlist(playlist_id[1])
+            else:
+                return self.resolve_url(url)
+
+            if not playlist:
+                raise SourceError("Яндекс Музыка: плейлист не найден", 404)
+            self._check_limit(playlist.track_count or 0, limit)
+            entries = playlist.tracks or (playlist.fetch_tracks() if playlist.track_count and playlist.owner else [])
+            self._check_limit(len(entries), limit)
+            missing = list(dict.fromkeys(entry.track_id for entry in entries if entry.track is None))
+            loaded = {str(track.id): track for track in self._api().tracks(missing)} if missing else {}
+            tracks = [entry.track or loaded.get(str(entry.id)) for entry in entries]
+            return self._collection(playlist.title, tracks, limit)
+        except YandexMusicError as e:
+            raise SourceError(f"Яндекс Музыка: {e}") from e
+
+    def _collection(self, title, tracks, limit: int) -> Collection:
+        self._check_limit(len(tracks), limit)
+        candidates = [self._candidate(track) for track in tracks if track and track.available]
+        return Collection(title or self.name, candidates, len(tracks) - len(candidates))
+
+    @staticmethod
+    def _check_limit(count: int, limit: int) -> None:
+        if count > limit:
+            raise SourceError(f"Максимум {limit} треков в альбоме или плейлисте", 400)
 
     def search(self, query: str) -> Candidate:
         try:

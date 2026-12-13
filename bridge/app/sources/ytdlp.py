@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yt_dlp
 
-from .base import Candidate, Source, SourceError
+from .base import Candidate, Collection, Source, SourceError, is_url
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ class YtDlpSource(Source):
         # Без шаблонов площадка ловит любую ссылку — это запасной вариант.
         return not self._patterns or any(p.search(url) for p in self._patterns)
 
-    def _extract(self, target: str, search: bool = False, **opts) -> dict:
+    def _extract(self, target: str, **opts) -> dict:
         try:
             with yt_dlp.YoutubeDL(self._opts(**opts)) as ydl:
                 info = ydl.extract_info(target, download=False)
@@ -80,26 +80,42 @@ class YtDlpSource(Source):
             raise SourceError(f"{self.name}: {_short(e)}") from e
         if info is None:
             raise SourceError(f"{self.name}: ничего не нашлось", 404)
-        if info.get("_type") == "playlist":
-            if not search:
-                raise SourceError(f"{self.name}: пока поддерживаются только ссылки на отдельные треки", 400)
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                raise SourceError(f"{self.name}: ничего не нашлось", 404)
-            info = entries[0]
         return info
 
     def resolve_url(self, url: str) -> Candidate:
-        # extract_flat: на плейлист yt-dlp сразу вернёт список, не разбирая
-        # каждое видео, и мы быстро ответим, что плейлисты пока не берём.
-        return self._candidate(self._extract(url, extract_flat="in_playlist"))
+        info = self._extract(url, extract_flat="in_playlist", playlistend=1)
+        if "entries" in info:
+            raise SourceError(f"{self.name}: нужна ссылка на отдельный трек", 400)
+        return self._candidate(info)
+
+    def resolve_collection(self, url: str, limit: int) -> Candidate | Collection:
+        # noplaylist сохраняет режим одного трека для YouTube watch?v=…&list=… .
+        info = self._extract(url, extract_flat="in_playlist", playlistend=limit + 1)
+        if "entries" not in info:
+            return self._candidate(info)
+        entries = list(info.get("entries") or [])
+        if max(len(entries), info.get("playlist_count") or 0) > limit:
+            raise SourceError(f"Максимум {limit} треков в альбоме или плейлисте", 400)
+
+        tracks = []
+        for entry in entries:
+            if not entry or entry.get("is_live") or entry.get("availability") in {"private", "needs_auth"}:
+                continue
+            candidate = self._candidate(entry, entry.get("webpage_url") or entry.get("url") or "")
+            if candidate.page_url and is_url(candidate.page_url):
+                tracks.append(candidate)
+        return Collection(info.get("title") or self.name, tracks, len(entries) - len(tracks))
 
     def search(self, query: str) -> Candidate:
         if not self._search_prefix:
             return super().search(query)
-        return self._candidate(self._extract(f"{self._search_prefix}1:{query}", search=True))
+        info = self._extract(f"{self._search_prefix}1:{query}")
+        track = next((e for e in (info.get("entries") or []) if e), None) if "entries" in info else info
+        if track is None:
+            raise SourceError(f"{self.name}: ничего не нашлось", 404)
+        return self._candidate(track)
 
-    def _candidate(self, info: dict) -> Candidate:
+    def _candidate(self, info: dict, url: str | None = None) -> Candidate:
         if info.get("is_live"):
             raise SourceError(f"{self.name}: прямые эфиры не поддерживаются", 400)
         title = (info.get("track") or info.get("title") or "Без названия").strip()
@@ -114,7 +130,8 @@ class YtDlpSource(Source):
             if artist and title.lower().startswith(prefix.lower()):
                 title = title[len(prefix):]
                 break
-        url = info.get("webpage_url") or info.get("original_url") or info.get("url")
+        if url is None:
+            url = info.get("webpage_url") or info.get("original_url") or info.get("url") or ""
         return Candidate(
             source=self.id,
             native_id=str(info.get("id") or url),

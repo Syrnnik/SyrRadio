@@ -19,7 +19,7 @@ import net.minecraftforge.network.simple.SimpleChannel;
  */
 public final class Net {
     /** Меняется при любом изменении формата пакетов, кроме Hello. */
-    public static final int PROTOCOL = 2;
+    public static final int PROTOCOL = 3;
     /** Размер куска трека в пакете. */
     public static final int CHUNK_SIZE = 32 * 1024;
 

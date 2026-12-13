@@ -15,7 +15,7 @@ def build_sources() -> list[Source]:
             "youtube", "YouTube",
             proxy=config.PROXY_YOUTUBE,
             search_prefix="ytsearch",
-            url_patterns=[r"(^|\.)youtube\.com/", r"(^|//)youtu\.be/"],
+            url_patterns=[r"(^|//|\.)youtube\.com/", r"(^|//)youtu\.be/"],
             uploader_is_artist=False,
         ),
         YtDlpSource(

@@ -1,8 +1,8 @@
 # SyrRadio
 
-One shared radio for a Minecraft server. Paste a link to a track — Yandex Music,
-YouTube, SoundCloud, Bandcamp or anything else [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-understands — and it plays for everyone on the server at the same time.
+One shared radio for a Minecraft server. Queue tracks, albums and playlists
+from Yandex Music, YouTube, SoundCloud, Bandcamp and other sources supported by
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), then press play to listen together.
 
 Forge 1.20.1. The mod is needed on the server and on every player who wants to
 listen; players without it can still join and simply don't hear the radio.
@@ -15,20 +15,23 @@ listen; players without it can still join and simply don't hear the radio.
 - **Player controls:** shuffle, previous, pause, next, repeat (off → whole list →
   this track). Pause and modes are shared by everyone.
 - **Seek** by dragging the knob on the progress bar.
-- **Drag to reorder** any track, including played ones. Every row has ▶ (play
-  now) and ✕ (remove); **Clear** empties the list after a confirmation click.
+- **Drag to reorder** any track, including played ones. Each row has buttons
+  to copy the track link, bookmark it, play it now or remove it.
+- **Personal bookmarks.** Search saved tracks by title or artist and add them
+  next or at the end of the queue. Bookmarks stay in your Minecraft instance.
 - **In sync.** A player who joins mid-track starts from the right second. The
   next track is sent in advance, so there is almost no gap between tracks.
 - **Personal volume.** Volume 0 turns the radio off just for you — the server
   then stops sending you files. Normal game music is never muted.
-- **Survives restarts.** The playlist, position and modes are saved in the world
-  folder. While nobody is listening, the radio pauses itself.
+- **Manual start.** Adding tracks leaves a paused radio on pause. Press ▶ to
+  start or resume after everyone leaves. After a server restart, the saved
+  track waits at the beginning.
 - **Friendly to players without the mod.** They join as usual and get a chat
   message with a download link. A player with an outdated version is asked to
   update; the radio stays silent for them instead of kicking them.
 
-Only links to single tracks for now — no albums or playlists. Tracks longer than
-20 minutes are rejected: files travel through the game connection.
+Album and playlist tracks are added together in source order. The queue holds
+up to 200 tracks, and tracks longer than 20 minutes are skipped or rejected.
 
 ## How it works
 
@@ -65,10 +68,13 @@ Press **`,`** (rebind in *Controls → SyrRadio*) to open the radio screen:
 | Part | What it does |
 |------|--------------|
 | Progress bar | Hover to see the knob, drag it to seek |
+| Track titles | Hover over a long title to scroll it. The bars beside the current track stop moving on pause. |
 | 🔀 ⏮ ⏯ ⏭ 🔁 | Shuffle, previous (restarts the track after 3 s), pause, next, repeat |
 | Volume | Your own volume; 0 = radio off for you |
-| Link field | Paste a track link, press Enter or **Add** |
-| Track list | Drag rows to reorder, ▶ to play, ✕ to remove, **Clear** to empty |
+| Link field | Paste a link, then choose **Add next** or **Add to queue**. Enter adds to the end. |
+| Track list | Drag to reorder, use the row buttons, or press **Clear** twice to empty the queue |
+| Bookmark button | Open the searchable list beside the queue. On narrow screens it opens separately. |
+| Bookmark rows | Copy the link, add the track next or last, or remove the bookmark. A green check confirms a copy. |
 
 ### Commands
 
@@ -76,7 +82,7 @@ Available to every player, the console and RCON:
 
 | Command | Description |
 |---------|-------------|
-| `/syrradio add <link>` | Add a track to the end of the list |
+| `/syrradio add <link>` | Add a track, album or playlist to the end of the list |
 | `/syrradio next` / `skip` / `prev` | Next / previous track |
 | `/syrradio pause` | Pause or resume |
 | `/syrradio repeat off\|all\|one` | Repeat mode |

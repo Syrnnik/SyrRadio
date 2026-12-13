@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from . import audio, config
 from .registry import SOURCES, source_for_url
-from .sources.base import Candidate, SourceError, is_url
+from .sources.base import Candidate, Collection, SourceError, is_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("syrradio")
@@ -38,6 +38,10 @@ _locks_guard = threading.Lock()
 
 class UrlBody(BaseModel):
     url: str
+
+
+class ResolveBody(UrlBody):
+    collections: bool = False
 
 
 class PlayedBody(BaseModel):
@@ -75,16 +79,16 @@ def _norm(url: str) -> str:
     return url
 
 
-def _resolve(url: str) -> Candidate:
-    cached = _candidates.get(url)
-    if cached:
-        return cached
-    cand = source_for_url(url).resolve_url(url)
-    if cand.duration_ms and cand.duration_ms > config.MAX_DURATION_SEC * 1000:
+def _remember(url: str, cand: Candidate) -> Candidate:
+    if cand.duration_ms > config.MAX_DURATION_SEC * 1000:
         limit = config.MAX_DURATION_SEC // 60
         raise SourceError(f"Трек длиннее {limit} минут, такие не берём", 400)
     _candidates[url] = cand
     return cand
+
+
+def _resolve(url: str) -> Candidate:
+    return _candidates.get(url) or _remember(url, source_for_url(url).resolve_url(url))
 
 
 def _track_json(cand: Candidate) -> dict:
@@ -94,9 +98,26 @@ def _track_json(cand: Candidate) -> dict:
 
 
 @app.post("/resolve", dependencies=[Depends(require_token)])
-def resolve(body: UrlBody):
+def resolve(body: ResolveBody):
     url = _norm(body.url)
-    cand = _resolve(url)
+    if body.collections and url not in _candidates:
+        result = source_for_url(url).resolve_collection(url, 200)
+        if isinstance(result, Collection):
+            tracks = [track for track in result.tracks
+                      if len(track.page_url) <= 2048 and track.duration_ms <= config.MAX_DURATION_SEC * 1000]
+            if not tracks:
+                raise SourceError("В альбоме или плейлисте нет доступных треков", 400)
+            for track in tracks:
+                # Для плоского списка длительность иногда неизвестна. Такую ссылку
+                # проверим по полным метаданным перед скачиванием.
+                if track.duration_ms > 0:
+                    _remember(track.page_url, track)
+            skipped = result.skipped + len(result.tracks) - len(tracks)
+            log.info("resolve %s → %s: %d треков", url, result.title, len(tracks))
+            return {"title": result.title, "tracks": [_track_json(track) for track in tracks], "skipped": skipped}
+        cand = _remember(url, result)
+    else:
+        cand = _resolve(url)
     log.info("resolve %s → %s (%s)", url, cand.display(), cand.source)
     return _track_json(cand)
 

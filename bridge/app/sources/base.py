@@ -43,6 +43,13 @@ class Candidate:
         return f"{self.artist} — {self.title}" if self.artist and self.artist != "—" else self.title
 
 
+@dataclass
+class Collection:
+    title: str
+    tracks: list[Candidate]
+    skipped: int = 0
+
+
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 
@@ -64,6 +71,9 @@ class Source(ABC):
 
     @abstractmethod
     def resolve_url(self, url: str) -> Candidate: ...
+
+    def resolve_collection(self, url: str, limit: int) -> Candidate | Collection:
+        return self.resolve_url(url)
 
     def search(self, query: str) -> Candidate:
         raise SourceError(f"{self.name}: поиск по названию не поддерживается", 400)

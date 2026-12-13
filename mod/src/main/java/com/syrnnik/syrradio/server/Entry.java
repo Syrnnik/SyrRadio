@@ -28,8 +28,8 @@ final class Entry {
         this.durationMs = durationMs;
     }
 
-    Entry(int id, String url, BridgeClient.Meta meta, String requestedBy) {
-        this(id, url, meta.title(), meta.artist(), meta.source(), requestedBy, meta.durationMs());
+    Entry(int id, BridgeClient.Meta meta, String requestedBy) {
+        this(id, meta.url(), meta.title(), meta.artist(), meta.source(), requestedBy, meta.durationMs());
     }
 
     int chunkCount() {
@@ -43,7 +43,7 @@ final class Entry {
             case FAILED -> TrackInfo.Status.FAILED;
             default -> TrackInfo.Status.QUEUED;
         };
-        return new TrackInfo(id, title, artist, source, durationMs, requestedBy, s);
+        return new TrackInfo(id, url, title, artist, source, durationMs, requestedBy, s);
     }
 
     String displayName() {

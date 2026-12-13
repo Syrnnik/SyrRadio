@@ -10,8 +10,8 @@
 | `soundcloud` | SoundCloud | yt-dlp, прокси `PROXY_OTHER` |
 | `other` | всё остальное, что понимает yt-dlp | yt-dlp, прокси `PROXY_OTHER` |
 
-- **Яндекс** ловит весь домен `music.yandex.*`, чтобы на альбом ответить
-  понятной ошибкой. Качает лучший mp3; если отдают только 30-секундный
+- **Яндекс** принимает отдельные треки, альбомы и плейлисты по ссылкам
+  `users/…/playlists/…` или `playlists/<uuid>`. Качает лучший mp3. Если отдают только 30-секундный
   отрывок — отказ «проверь подписку». Без токена площадка выключена.
   Отметки о прослушивании — только с `YANDEX_REPORT_PLAYS=true`.
 - **yt-dlp** для YouTube нужен deno (есть в образе) — им решаются
@@ -26,7 +26,8 @@
 ## Новая площадка
 
 1. Класс-наследник `Source` (`sources/base.py`): `matches(url)`,
-   `resolve_url(url)`, `download(cand, dir)`, при желании `report_played`.
+   `resolve_url(url)`, `download(cand, dir)`. Для подборок можно реализовать
+   `resolve_collection(url, limit)`, для отметок о прослушивании — `report_played`.
 2. Ошибку, которую надо показать игроку, бросать `SourceError(текст)`.
    Если повторять бессмысленно — `SourceError(текст, retry=False)`.
 3. Добавить в `build_sources()` до `other`.

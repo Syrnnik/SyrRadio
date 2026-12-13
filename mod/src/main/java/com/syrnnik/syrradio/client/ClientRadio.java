@@ -11,6 +11,7 @@ import com.syrnnik.syrradio.net.RepeatMode;
 import com.syrnnik.syrradio.net.StatePacket;
 import com.syrnnik.syrradio.net.TrackInfo;
 import net.minecraft.ChatFormatting;
+import net.minecraft.Util;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
@@ -153,7 +154,7 @@ public final class ClientRadio {
     void onNotice(NoticePacket p) {
         notice = p.text();
         noticeError = p.error();
-        noticeAt = System.currentTimeMillis();
+        noticeAt = Util.getMillis();
         Minecraft mc = Minecraft.getInstance();
         if (!(mc.screen instanceof RadioScreen)) {
             Component c = p.error() ? p.text().copy().withStyle(ChatFormatting.RED) : p.text();
@@ -315,7 +316,12 @@ public final class ClientRadio {
     }
 
     Component notice() {
-        return notice != null && System.currentTimeMillis() - noticeAt < 8000 ? notice : null;
+        return notice;
+    }
+
+    float noticeOpacity() {
+        long age = Util.getMillis() - noticeAt;
+        return Math.min(RadioMotion.progress(age, 140), RadioMotion.progress(8000 - age, 200));
     }
 
     boolean noticeError() {

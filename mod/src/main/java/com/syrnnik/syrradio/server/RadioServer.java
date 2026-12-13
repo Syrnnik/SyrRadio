@@ -2,6 +2,7 @@ package com.syrnnik.syrradio.server;
 
 import com.syrnnik.syrradio.SyrRadio;
 import com.syrnnik.syrradio.config.ServerConfig;
+import com.syrnnik.syrradio.net.AddPacket;
 import com.syrnnik.syrradio.net.ChunkPacket;
 import com.syrnnik.syrradio.net.ControlPacket;
 import com.syrnnik.syrradio.net.HelloPacket;
@@ -28,13 +29,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Радио на сервере: список треков с курсором «сейчас играет», режимы плеера
  * и раздача файлов игрокам.
  *
  * Треки до курсора уже играли, после — будут. Курсор, равный размеру списка,
- * значит «всё доиграло»: новый трек встанет на это место и сразу заиграет.
+ * значит «всё доиграло»: новый трек встанет на это место и будет ждать запуска.
  *
  * Всё состояние меняется только в серверном потоке. Ответы bridge приходят из
  * чужих потоков и возвращаются сюда через server.execute().
@@ -80,6 +82,7 @@ public final class RadioServer {
     private final List<Entry> list = new ArrayList<>();
     private MinecraftServer server;
     private RadioStore store;
+    private CompletableFuture<Void> pendingAdds = CompletableFuture.completedFuture(null);
 
     private int nextId = 1;
     private int cursor;
@@ -90,9 +93,7 @@ public final class RadioServer {
     private boolean started;
     /** Когда у текущего трека была (или будет) позиция 0, по часам сервера. */
     private long startAt;
-    private boolean paused;
-    /** Пауза поставлена не человеком, а потому что слушать некому. */
-    private boolean autoPaused;
+    private boolean paused = true;
     private long pausedPos;
     /** Растёт при каждом запуске трека — клиенты по нему перезапускают звук. */
     private int serial;
@@ -127,8 +128,9 @@ public final class RadioServer {
             SyrRadio.LOG.info("SyrRadio: восстановлено {} треков, текущий — {}", list.size(), cursor + 1);
         }
         started = false;
-        paused = false;
-        autoPaused = false;
+        paused = true;
+        pausedPos = 0;
+        pendingAdds = CompletableFuture.completedFuture(null);
     }
 
     public void shutdown() {
@@ -137,7 +139,8 @@ public final class RadioServer {
         listeners.clear();
         cursor = 0;
         started = false;
-        paused = false;
+        paused = true;
+        pausedPos = 0;
         server = null;
         store = null;
     }
@@ -257,44 +260,73 @@ public final class RadioServer {
     }
 
     public void add(String url, CommandSourceStack src) {
-        server = src.getServer();
-        String clean = url.trim();
-        String who = src.getTextName();
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            notify(src, Component.translatableWithFallback("syrradio.notice.not_url", "Paste a track link (https://...)"), true);
-            return;
-        }
-        notify(src, Component.translatableWithFallback("syrradio.notice.resolving", "Looking up the track…"), false);
-        // Номер берём сразу: по нему трек встанет в порядке добавления,
-        // даже если площадка ответила позже, чем на следующий трек.
-        int id = nextId++;
-        bridge.resolve(clean).whenComplete((meta, err) -> server.execute(() -> {
-            if (err != null) {
-                notify(src, Component.translatableWithFallback("syrradio.notice.failed", "Couldn't add: %s",
-                    BridgeClient.message(err)), true);
-                return;
-            }
-            Entry e = new Entry(id, clean, meta, who);
-            append(e);
-            SyrRadio.LOG.info("SyrRadio: {} добавил {} ({})", who, e.displayName(), clean);
-            notify(src, Component.translatableWithFallback("syrradio.notice.added", "Added: %s", e.displayName()), false);
-            changed();
-        }));
+        add(url, AddPacket.Position.END, src);
     }
 
-    private void append(Entry e) {
-        // В конец, но перед теми ещё не игравшими треками, что добавлены позже
-        // (их ответ от площадки пришёл раньше).
-        int at = list.size();
-        while (at - 1 > cursor && list.get(at - 1).id > e.id) {
-            at--;
+    public void add(String url, AddPacket.Position position, CommandSourceStack src) {
+        String clean = url.trim();
+        if (!AddPacket.isSupportedUrl(clean)) {
+            notify(src, Component.translatableWithFallback("syrradio.notice.not_url", "Paste a track, album or playlist link (https://...)"), true);
+            return;
         }
-        list.add(at, e);
-        // Список не бесконечный: лишнее срезаем со стороны сыгранного.
-        while (list.size() > MAX_TRACKS && cursor > 0) {
+        notify(src, Component.translatableWithFallback("syrradio.notice.resolving", "Looking up the link…"), false);
+        MinecraftServer gameServer = src.getServer();
+        var resolved = bridge.resolve(clean);
+        // Запросы к площадкам идут параллельно, а их результаты встают в очередь по порядку.
+        pendingAdds = pendingAdds.handle((previous, failure) -> null).thenCompose(previous ->
+            resolved.handleAsync((result, err) -> {
+                if (server == gameServer) {
+                    finishAdd(src, position, result, err);
+                }
+                return null;
+            }, gameServer));
+    }
+
+    private void finishAdd(CommandSourceStack src, AddPacket.Position position, BridgeClient.Resolved result, Throwable err) {
+        if (err != null) {
+            notify(src, Component.translatableWithFallback("syrradio.notice.failed", "Couldn't add: %s",
+                BridgeClient.message(err)), true);
+            return;
+        }
+        var tracks = result.tracks().stream().filter(track -> AddPacket.isSupportedUrl(track.url())).toList();
+        if (tracks.isEmpty()) {
+            notify(src, Component.translatableWithFallback("syrradio.notice.no_tracks", "No playable tracks found"), true);
+            return;
+        }
+        if (list.size() - cursor + tracks.size() > MAX_TRACKS) {
+            notify(src, Component.translatableWithFallback("syrradio.notice.queue_full", "Not enough room in the queue (%s tracks maximum)", MAX_TRACKS), true);
+            return;
+        }
+        while (list.size() + tracks.size() > MAX_TRACKS) {
             dropAudio(list.remove(0));
             cursor--;
         }
+        String who = src.getTextName();
+        List<Entry> added = new ArrayList<>(tracks.size());
+        for (BridgeClient.Meta track : tracks) {
+            added.add(new Entry(nextId++, track, who));
+        }
+        int at = position == AddPacket.Position.NEXT ? Math.min(cursor + 1, list.size()) : list.size();
+        list.addAll(at, added);
+        retainAudio();
+
+        Component message;
+        if (result.collectionTitle() == null) {
+            String name = added.get(0).displayName();
+            SyrRadio.LOG.info("SyrRadio: {} добавил {} ({})", who, name, tracks.get(0).url());
+            message = Component.translatableWithFallback("syrradio.notice.added", "Added: %s", name);
+        } else {
+            SyrRadio.LOG.info("SyrRadio: {} добавил {} треков из {}", who, added.size(), result.collectionTitle());
+            var collectionMessage = Component.translatableWithFallback("syrradio.notice.added_collection",
+                "Added %s tracks from %s", added.size(), result.collectionTitle());
+            int skipped = result.skipped() + result.tracks().size() - tracks.size();
+            if (skipped > 0) {
+                collectionMessage.append(Component.translatableWithFallback("syrradio.notice.skipped_tracks", " (skipped: %s)", skipped));
+            }
+            message = collectionMessage;
+        }
+        notify(src, message, false);
+        changed();
     }
 
     public void control(ControlPacket.Action action, int trackId, String who) {
@@ -351,19 +383,21 @@ public final class RadioServer {
     }
 
     public boolean togglePause(String who) {
-        if (current() == null) {
+        Entry cur = current();
+        if (cur == null) {
             return false;
         }
         long now = System.currentTimeMillis();
         if (paused) {
             if (started) {
-                startAt = now - pausedPos + 150;
+                startAt = now - pausedPos + graceMs(cur);
+            } else if (cur.state == Entry.State.FAILED) {
+                cur.state = Entry.State.QUEUED;
             }
             paused = false;
-            autoPaused = false;
             SyrRadio.LOG.info("SyrRadio: {} снял с паузы", who);
         } else {
-            pausedPos = started ? now - startAt : 0;
+            pausedPos = started ? Math.max(0, now - startAt) : 0;
             paused = true;
             SyrRadio.LOG.info("SyrRadio: {} поставил на паузу", who);
         }
@@ -413,6 +447,7 @@ public final class RadioServer {
         }
         stopCurrent();
         cursor = i;
+        paused = false;
         Entry e = list.get(i);
         if (e.state == Entry.State.FAILED) {
             e.state = Entry.State.QUEUED; // дадим ещё шанс
@@ -457,6 +492,9 @@ public final class RadioServer {
         if (wasCurrent && cursor >= list.size() && repeat == RepeatMode.ALL && !list.isEmpty()) {
             cursor = 0;
         }
+        if (current() == null) {
+            paused = true;
+        }
         retainAudio();
         changed();
         return true;
@@ -478,6 +516,7 @@ public final class RadioServer {
         }
         list.clear();
         cursor = 0;
+        paused = true;
         SyrRadio.LOG.info("SyrRadio: {} очистил список", who);
         changed();
     }
@@ -506,8 +545,7 @@ public final class RadioServer {
             }
         }
         started = false;
-        paused = false;
-        autoPaused = false;
+        pausedPos = 0;
     }
 
     /** Перейти к следующему треку (по кнопке или когда текущий доиграл). */
@@ -523,6 +561,7 @@ public final class RadioServer {
             cursor = 0;
         } else {
             cursor = n;
+            paused = true;
         }
         retainAudio();
     }
@@ -559,29 +598,21 @@ public final class RadioServer {
         long now = System.currentTimeMillis();
         boolean anyone = hasListeners();
 
+        if (!anyone && !paused) {
+            pausedPos = Math.max(0, position());
+            paused = true;
+            changed();
+        }
+
         Entry cur = current();
-        if (cur != null && cur.state == Entry.State.FAILED) {
+        if (!paused && cur != null && cur.state == Entry.State.FAILED) {
             skipFailed();
             cur = current();
         }
 
         if (cur != null) {
             prepare(cur);
-            if (!anyone) {
-                // Слушать некому: не играем в пустой мир и не шлём площадкам «прослушивания».
-                if (started && !paused) {
-                    pausedPos = now - startAt;
-                    paused = true;
-                    autoPaused = true;
-                }
-            } else if (autoPaused) {
-                startAt = now - pausedPos + graceMs(cur);
-                paused = false;
-                autoPaused = false;
-                changed();
-            }
-
-            if (anyone && cur.state == Entry.State.READY && !started && !paused) {
+            if (cur.state == Entry.State.READY && !started && !paused) {
                 startAt = now + graceMs(cur);
                 started = true;
                 serial++;
@@ -675,6 +706,7 @@ public final class RadioServer {
             if (cursor + 1 >= list.size() && repeat != RepeatMode.ALL) {
                 cursor = list.size();
                 started = false;
+                paused = true;
                 changed();
                 return;
             }
@@ -682,6 +714,7 @@ public final class RadioServer {
         }
         cursor = list.size(); // всё в списке сломано
         started = false;
+        paused = true;
         changed();
     }
 
@@ -690,8 +723,9 @@ public final class RadioServer {
             return;
         }
         e.state = Entry.State.PREPARING;
-        bridge.audio(e.url).whenComplete((audio, err) -> server.execute(() -> {
-            if (!list.contains(e)) {
+        MinecraftServer gameServer = server;
+        bridge.audio(e.url).whenComplete((audio, err) -> gameServer.execute(() -> {
+            if (server != gameServer || !list.contains(e)) {
                 return;
             }
             if (err != null) {

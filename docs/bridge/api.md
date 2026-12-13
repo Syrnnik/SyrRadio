@@ -7,12 +7,14 @@
 | Запрос | Ответ |
 |--------|-------|
 | `GET /health` | `{"ok": true, "sources": [...]}` — какие площадки включены |
-| `POST /resolve {"url"}` | `source`, `native_id`, `title`, `artist`, `duration_ms`, `page_url` |
+| `POST /resolve {"url", "collections": true}` | У трека `source`, `native_id`, `title`, `artist`, `duration_ms`, `page_url`. У подборки `title`, `tracks` в исходном порядке и число пропущенных `skipped`. |
 | `POST /audio {"url"}` | трек в ogg vorbis, заголовок `X-Duration-Ms` |
 | `POST /played {"url", "seconds"}` | сколько трек реально играл |
 
-- `/resolve` отказывает ссылкам на плейлисты и альбомы, не-ссылкам и трекам
-  длиннее `MAX_DURATION_SEC`.
+- Без `collections: true` `/resolve` принимает только отдельные треки.
+  Максимум 200 позиций в альбоме или плейлисте. Недоступные записи и треки
+  длиннее `MAX_DURATION_SEC` пропускаются, если это известно при добавлении.
+  YouTube-ссылка `watch?v=…&list=…` добавляет один трек.
 - `/audio` при первом запросе качает и перекодирует (10–20 с), повторные
   отдаёт из кэша. Один и тот же трек не качается дважды одновременно.
   Не скачалось — ещё попытка через `DOWNLOAD_RETRY_DELAY_SEC`, всего

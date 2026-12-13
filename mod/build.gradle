@@ -41,6 +41,27 @@ minecraft {
     }
 }
 
+def applyDevClientOptions = tasks.register('applyDevClientOptions') {
+    doLast {
+        def overrides = file('dev-client-options.txt').readLines('UTF-8').findAll { !it.isBlank() }
+        def keys = overrides.collect { it.split(':', 2)[0] }.toSet()
+        def options = new File(minecraft.runs.getByName('client').workingDirectory, 'options.txt')
+        // Версия данных Minecraft 1.20.1 для нового профиля.
+        def current = options.exists() ? options.readLines('UTF-8') : ['version:3465']
+        def updated = current.findAll { !keys.contains(it.split(':', 2)[0]) } + overrides
+        if (updated != current) {
+            options.parentFile.mkdirs()
+            options.setText(updated.join('\n') + '\n', 'UTF-8')
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == 'runClient') {
+        dependsOn applyDevClientOptions
+    }
+}
+
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
 }

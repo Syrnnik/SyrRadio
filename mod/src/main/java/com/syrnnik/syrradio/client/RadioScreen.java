@@ -5,13 +5,16 @@ import com.syrnnik.syrradio.net.AddPacket;
 import com.syrnnik.syrradio.net.ControlPacket;
 import com.syrnnik.syrradio.net.MovePacket;
 import com.syrnnik.syrradio.net.Net;
+import com.syrnnik.syrradio.net.NoticePacket;
 import com.syrnnik.syrradio.net.RemovePacket;
 import com.syrnnik.syrradio.net.RepeatMode;
 import com.syrnnik.syrradio.net.SeekPacket;
 import com.syrnnik.syrradio.net.TrackInfo;
 import net.minecraft.ChatFormatting;
+import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
@@ -30,21 +33,34 @@ import java.util.function.IntSupplier;
  * Экран радио: что играет, кнопки плеера, громкость, добавить трек по ссылке
  * и весь список треков — сыгранные серым, порядок меняется перетаскиванием.
  *
- * Панель подстраивается под окно: по ширине не шире 340, по высоте список
- * занимает столько строк, сколько влезает, и прокручивается колесом.
+ * Закладки открываются справа от плеера или отдельно в узком окне.
+ * У очереди и результатов поиска независимая прокрутка.
  */
 public final class RadioScreen extends Screen {
     static final ResourceLocation ICONS = new ResourceLocation(SyrRadio.MOD_ID, "textures/gui/icons.png");
     static final int ICON_SHUFFLE = 0, ICON_PREV = 1, ICON_PLAY = 2, ICON_PAUSE = 3, ICON_NEXT = 4,
-        ICON_REPEAT = 5, ICON_REPEAT_ONE = 6, ICON_REMOVE = 7, ICON_PLAY_SMALL = 8;
-    private static final int ICON_COUNT = 9;
+        ICON_REPEAT = 5, ICON_REPEAT_ONE = 6, ICON_REMOVE = 7, ICON_PLAY_SMALL = 8, ICON_COPY = 9,
+        ICON_BOOKMARK = 10, ICON_ADD_NEXT = 11, ICON_ADD_END = 12;
+    private static final int ICON_COUNT = 13;
 
     private static final int MAX_W = 340;
+    private static final int SCREEN_MARGIN = 12;
+    private static final int PANEL_TOP_PAD = 12;
+    private static final int PANEL_BOTTOM_PAD = 6;
+    private static final int PANEL_GAP = 22;
+    private static final int MIN_PLAYER_W = 242;
+    private static final int MIN_BOOKMARK_W = 154;
+    private static final int BOOKMARK_SEARCH_Y = 20;
+    private static final int BOOKMARK_HEADER_H = BOOKMARK_SEARCH_Y + 26;
     private static final int ROW_H = 12;
     private static final int ROW_ICON = 10;
+    private static final int ROW_ACTION_W = ROW_ICON + 3;
     // Раскладка по вертикали, от верха панели. Отступ между строкой времени и
     // кнопками плеера такой же, как между кнопками и полем ссылки.
-    private static final int NOW_Y = 14;
+    private static final int NOW_Y = 18;
+    private static final int NOW_ACTION_Y = NOW_Y - 2;
+    private static final int TITLE_GAP = 4;
+    private static final int METER_W = 13;
     private static final int BAR_Y = NOW_Y + 24;
     private static final int STATUS_Y = BAR_Y + 6;
     private static final int CONTROLS_Y = STATUS_Y + 15;
@@ -53,6 +69,7 @@ public final class RadioScreen extends Screen {
     private static final int LIST_HEADER_Y = NOTICE_Y + 12;
     /** Сколько от верха панели до первой строки списка. */
     private static final int HEADER_H = LIST_HEADER_Y + 13;
+    private static final int FIXED_PANEL_H = PANEL_TOP_PAD + HEADER_H + PANEL_BOTTOM_PAD;
 
     private static final int COLOR_PLAYED = 0x7A7A7A;
     private static final int COLOR_CURRENT = 0x7CFF9E;
@@ -67,6 +84,8 @@ public final class RadioScreen extends Screen {
 
     private EditBox url;
     private String urlDraft = "";
+    private IconButton bookmarksBtn, closeBookmarksBtn, addNext, addEnd;
+    private VolumeSlider volumeSlider;
     private IconButton prevBtn;
     private IconButton playBtn;
     private IconButton nextBtn;
@@ -76,11 +95,36 @@ public final class RadioScreen extends Screen {
 
     private int scroll;
     private int lastCurrentId = -1;
+    private final TrackBookmarks bookmarks = new TrackBookmarks();
+    private final RadioMotion.Slide opening = new RadioMotion.Slide(180);
+    private int openingOffset;
+    private final RadioMotion.Slide drawer = new RadioMotion.Slide(190);
+    private final RadioMotion.Queue queueMotion = new RadioMotion.Queue();
+    private final RadioMotion.Marquee marquee = new RadioMotion.Marquee();
+    private long frameTime;
+    private int openLeft, openWidth, closedWidth, openBookmarkLeft;
+    private String savedLink;
+    private static final int CURRENT_ROW = -1, SAVED_ROW = -2;
+    private int copiedRow;
+    private String copiedLink;
+    private long copiedAt, savedAt;
+    private boolean showBookmarks;
+    private boolean bookmarksOnly;
+    private int bookmarkLeft, bookmarkW, bookmarkTop, bookmarkRows, bookmarkScroll;
+    private EditBox search;
+    private String query = "";
+    private List<TrackBookmarks.Bookmark> matches = bookmarks.entries();
+    private RowActions playerActions, bookmarkActions;
+    private int currentTitleWidth;
+    private String currentTitle;
+    private RowActions currentActions;
 
     /** Перетаскивание: id трека, где нажали, и началось ли движение. */
     private int pressId = -1;
     private double pressY;
     private boolean dragging;
+    private long holdDropUntil;
+    private int heldFrom, heldTo;
     private double mouseYNow;
     private double mouseXNow;
 
@@ -104,61 +148,197 @@ public final class RadioScreen extends Screen {
     @Override
     protected void init() {
         builtCompatible = radio().isCompatible();
-        panelW = Math.min(MAX_W, width - 24);
+        url = null;
+        search = null;
+        closeBookmarksBtn = null;
+        bookmarksOnly = false;
+        int contentWidth = width - 2 * (SCREEN_MARGIN + 8);
+        closedWidth = panelW = Math.min(MAX_W, contentWidth);
         left = (width - panelW) / 2;
 
         if (!builtCompatible) {
-            top = Math.max(8, height / 2 - 60);
+            top = Math.max(PANEL_TOP_PAD, height / 2 - 60) + openingOffset;
             addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, b -> onClose())
                 .bounds(width / 2 - 50, top + 90, 100, 20).build());
             return;
         }
 
+        queueMotion.update(radio().tracks(), -1, -1, Util.getMillis());
         listRows = wantedRows();
-        int panelH = HEADER_H + listRows * ROW_H + 6;
-        top = Math.max(8, (height - panelH) / 2);
+        int panelH = FIXED_PANEL_H + listRows * ROW_H;
+        top = PANEL_TOP_PAD + Math.max(0, (height - panelH) / 2) + openingOffset;
         listTop = top + HEADER_H;
 
-        // Кнопки плеера слева, громкость справа.
+        // На узких экранах сначала уменьшаем поля, затем переходим к одной панели.
+        int available = Math.min(width - 24 - PANEL_GAP,
+            Math.max(MIN_PLAYER_W + MIN_BOOKMARK_W, contentWidth - PANEL_GAP));
+        boolean split = available >= MIN_PLAYER_W + MIN_BOOKMARK_W;
+        bookmarksOnly = showBookmarks && !split;
+        openWidth = closedWidth;
+        openLeft = left;
+        if (split) {
+            bookmarkW = Math.min(230, Math.min(available - MIN_PLAYER_W, available * 2 / 5));
+            openWidth = Math.min(MAX_W, available - bookmarkW);
+            openLeft = (width - openWidth - PANEL_GAP - bookmarkW) / 2;
+            openBookmarkLeft = openLeft + openWidth + PANEL_GAP;
+        } else {
+            bookmarkW = panelW;
+            openBookmarkLeft = left;
+        }
+        // При закрытии оставляем правую панель на экране до конца движения.
+        if (showBookmarks || (split && drawer.value(Util.getMillis()) > 0)) {
+            bookmarkLeft = openBookmarkLeft;
+            initBookmarks();
+        }
+        if (!bookmarksOnly) {
+            initPlayer();
+        }
+        placePanels(Util.getMillis(), true);
+        if (lastCurrentId != currentId()) {
+            scrollToCurrent();
+        }
+        clampScroll();
+        updateButtons();
+        setInitialFocus(showBookmarks ? search : url);
+    }
+
+    /** Запуск с первого кадра экрана. Перестройка виджетов не повторяет анимацию. */
+    private void animateOpening(long now) {
+        opening.target(1, now);
+        int offset = Math.round(10 * (1 - opening.value(now)));
+        int dy = offset - openingOffset;
+        if (dy == 0) {
+            return;
+        }
+        openingOffset = offset;
+        top += dy;
+        listTop += dy;
+        bookmarkTop += dy;
+        for (var child : children()) {
+            if (child instanceof AbstractWidget widget) {
+                widget.setY(widget.getY() + dy);
+            }
+        }
+    }
+
+    /** Сдвигаем сами виджеты, чтобы во время движения клики совпадали с отрисовкой. */
+    private void placePanels(long now, boolean force) {
+        float open = drawer.value(now);
+        if (search != null) {
+            int startX = bookmarksOnly ? openBookmarkLeft + 12 : width + 8;
+            int x = startX + Math.round((openBookmarkLeft - startX) * open);
+            if (force || bookmarkLeft != x) {
+                bookmarkLeft = x;
+                bookmarkActions = new RowActions(x + bookmarkW);
+                closeBookmarksBtn.setX(x + bookmarkW - 20);
+                search.setX(x + 1);
+            }
+            if (!showBookmarks && open == 0) {
+                removeWidget(search);
+                removeWidget(closeBookmarksBtn);
+                search = null;
+                closeBookmarksBtn = null;
+            }
+        }
+        if (bookmarksOnly) {
+            return;
+        }
+        int center = (width - closedWidth) / 2;
+        int x = center + Math.round((openLeft - center) * open);
+        int w = closedWidth + Math.round((openWidth - closedWidth) * open);
+        if (!force && x == left && w == panelW) {
+            return;
+        }
+        left = x;
+        panelW = w;
+        playerActions = new RowActions(left + panelW);
+        layoutCurrentTitle();
+        bookmarksBtn.setX(left + panelW - 20);
+        shuffleBtn.setX(left);
+        prevBtn.setX(left + 24);
+        playBtn.setX(left + 48);
+        nextBtn.setX(left + 72);
+        repeatBtn.setX(left + 96);
+        volumeSlider.setX(left + 124);
+        volumeSlider.setWidth(panelW - 124);
+        url.setX(left + 1);
+        if (force || url.getWidth() != panelW - 49) {
+            url.setWidth(panelW - 49);
+            var hint = Component.translatable("syrradio.screen.url_hint");
+            if (font.width(hint) > url.getInnerWidth()) {
+                hint = Component.translatable("syrradio.screen.url_hint_short");
+            }
+            url.setHint(hint.withStyle(ChatFormatting.DARK_GRAY));
+        }
+        addNext.setX(left + panelW - 44);
+        addEnd.setX(left + panelW - 20);
+    }
+
+    private void initBookmarks() {
+        bookmarkTop = top + BOOKMARK_HEADER_H;
+        int bottom = listTop + listRows * ROW_H;
+        bookmarkRows = (bottom - bookmarkTop) / ROW_H - (bookmarksOnly ? 1 : 0);
+
+        closeBookmarksBtn = new IconButton(bookmarkLeft + bookmarkW - 20, top - 6, () -> ICON_REMOVE,
+            () -> false, b -> toggleBookmarks());
+        closeBookmarksBtn.active = showBookmarks;
+        closeBookmarksBtn.setTooltip(Tooltip.create(Component.translatable("syrradio.screen.close_bookmarks")));
+        addRenderableWidget(closeBookmarksBtn);
+        Component hint = Component.translatable("syrradio.screen.search_bookmarks");
+        search = new EditBox(font, bookmarkLeft + 1, top + BOOKMARK_SEARCH_Y + 1, bookmarkW - 2, 18, hint);
+        search.active = showBookmarks;
+        search.setMaxLength(256);
+        search.setHint(hint.copy().withStyle(ChatFormatting.DARK_GRAY));
+        search.setValue(query);
+        search.setResponder(value -> {
+            query = value;
+            bookmarkScroll = 0;
+            filterBookmarks();
+        });
+        addRenderableWidget(search);
+    }
+
+    private void initPlayer() {
+        bookmarksBtn = new IconButton(0, top - 6, () -> ICON_BOOKMARK,
+            () -> showBookmarks, b -> toggleBookmarks());
+        bookmarksBtn.setTooltip(Tooltip.create(Component.translatable("syrradio.screen.bookmarks")));
+        addRenderableWidget(bookmarksBtn);
+
+        // Горизонтальные координаты задаёт placePanels при каждом сдвиге.
         int y = top + CONTROLS_Y;
-        int x = left;
-        shuffleBtn = addRenderableWidget(new IconButton(x, y, () -> ICON_SHUFFLE, () -> radio().shuffle(),
+        shuffleBtn = addRenderableWidget(new IconButton(0, y, () -> ICON_SHUFFLE, () -> radio().shuffle(),
             b -> control(ControlPacket.Action.SHUFFLE)));
-        x += 24;
-        prevBtn = addRenderableWidget(new IconButton(x, y, () -> ICON_PREV, () -> false,
+        prevBtn = addRenderableWidget(new IconButton(0, y, () -> ICON_PREV, () -> false,
             b -> control(ControlPacket.Action.PREV)));
-        x += 24;
-        playBtn = addRenderableWidget(new IconButton(x, y, () -> showsPause() ? ICON_PAUSE : ICON_PLAY, () -> false,
+        playBtn = addRenderableWidget(new IconButton(0, y, () -> showsPause() ? ICON_PAUSE : ICON_PLAY, () -> false,
             b -> control(ControlPacket.Action.PAUSE)));
-        x += 24;
-        nextBtn = addRenderableWidget(new IconButton(x, y, () -> ICON_NEXT, () -> false,
+        nextBtn = addRenderableWidget(new IconButton(0, y, () -> ICON_NEXT, () -> false,
             b -> control(ControlPacket.Action.NEXT)));
-        x += 24;
-        repeatBtn = addRenderableWidget(new IconButton(x, y,
+        repeatBtn = addRenderableWidget(new IconButton(0, y,
             () -> radio().repeat() == RepeatMode.ONE ? ICON_REPEAT_ONE : ICON_REPEAT,
             () -> radio().repeat() != RepeatMode.OFF,
             b -> control(ControlPacket.Action.REPEAT)));
-        x += 28;
-        addRenderableWidget(new VolumeSlider(x, y, left + panelW - x, 20, radio().volume()));
+        volumeSlider = addRenderableWidget(new VolumeSlider(0, y, panelW - 124, 20, radio().volume()));
 
         y = top + URL_Y;
-        url = new EditBox(font, left + 1, y + 1, panelW - 72, 18, Component.translatable("syrradio.screen.url_hint"));
+        url = new EditBox(font, left + 1, y + 1, panelW - 49, 18, Component.translatable("syrradio.screen.url_hint"));
         url.setMaxLength(AddPacket.MAX_URL);
-        url.setHint(Component.translatable("syrradio.screen.url_hint").withStyle(ChatFormatting.DARK_GRAY));
         url.setValue(urlDraft);
         url.setResponder(s -> urlDraft = s);
         addRenderableWidget(url);
-        addRenderableWidget(Button.builder(Component.translatable("syrradio.screen.add"), b -> submit())
-            .bounds(left + panelW - 66, y, 66, 20).build());
-
-        scrollToCurrent();
-        updateButtons();
-        setInitialFocus(url);
+        addNext = new IconButton(0, y, () -> ICON_ADD_NEXT, () -> false,
+            b -> submit(AddPacket.Position.NEXT));
+        addNext.setTooltip(Tooltip.create(Component.translatable("syrradio.screen.add_next")));
+        addRenderableWidget(addNext);
+        addEnd = new IconButton(0, y, () -> ICON_ADD_END, () -> false,
+            b -> submit(AddPacket.Position.END));
+        addEnd.setTooltip(Tooltip.create(Component.translatable("syrradio.screen.add_end")));
+        addRenderableWidget(addEnd);
     }
 
     /** Сколько строк списка показать: по числу треков (не меньше 8), но не больше, чем влезает в окно. */
     private int wantedRows() {
-        int maxRows = Math.max(2, (height - 16 - HEADER_H - 6) / ROW_H);
+        int maxRows = Math.max(2, (height - 2 * SCREEN_MARGIN - FIXED_PANEL_H) / ROW_H);
         return Math.min(maxRows, Math.max(8, radio().tracks().size()));
     }
 
@@ -171,37 +351,91 @@ public final class RadioScreen extends Screen {
         Net.toServer(new ControlPacket(action, cur == null ? -1 : cur.id()));
     }
 
-    private void submit() {
+    private void submit(AddPacket.Position position) {
         String text = url.getValue().trim();
         if (!text.isEmpty()) {
-            Net.toServer(new AddPacket(text));
+            Net.toServer(new AddPacket(text, position));
             url.setValue("");
         }
     }
 
+    private void toggleBookmarks() {
+        showBookmarks = !showBookmarks;
+        drawer.target(showBookmarks ? 1 : 0, Util.getMillis());
+        rebuildWidgets();
+    }
+
+    private void filterBookmarks() {
+        matches = bookmarks.search(query);
+        clampScroll();
+    }
+
+    private void copyLink(String link, int row) {
+        minecraft.keyboardHandler.setClipboard(link);
+        copiedRow = row;
+        copiedLink = link;
+        copiedAt = Util.getMillis();
+        localNotice("syrradio.notice.copied", false);
+    }
+
+    private void toggleBookmark(TrackInfo track) {
+        if (bookmarks.contains(track.url())) {
+            removeBookmark(track.url());
+        } else if (bookmarks.add(track)) {
+            savedLink = track.url();
+            savedAt = Util.getMillis();
+            localNotice("syrradio.notice.bookmarked", false);
+            filterBookmarks();
+        } else {
+            localNotice("syrradio.notice.bookmark_error", true);
+        }
+    }
+
+    private void removeBookmark(String link) {
+        if (bookmarks.remove(link)) {
+            localNotice("syrradio.notice.bookmark_removed", false);
+            filterBookmarks();
+        } else {
+            localNotice("syrradio.notice.bookmark_error", true);
+        }
+    }
+
+    private void localNotice(String key, boolean error) {
+        radio().onNotice(new NoticePacket(Component.translatable(key), error));
+    }
+
     /** Сервер прислал новое состояние. Кнопки рисуют себя сами, перестраиваем только при смене совместимости. */
     void onRadioChanged() {
+        holdDropUntil = 0;
+        if (!dragging) {
+            queueMotion.update(radio().tracks(), -1, -1, Util.getMillis());
+        }
         // Список вырос или сжался так, что панель меняет высоту, — раскладываем заново.
         if (radio().isCompatible() != builtCompatible || (builtCompatible && !dragging && !seeking && wantedRows() != listRows)) {
-            boolean focused = url != null && url.isFocused();
+            boolean editingLink = url != null && url.isFocused();
             rebuildWidgets();
-            if (focused && url != null) {
+            if (editingLink && url != null) {
                 setFocused(url);
             }
             return;
         }
-        TrackInfo cur = radio().current();
-        int curId = cur == null ? -1 : cur.id();
-        if (curId != lastCurrentId && !dragging) {
+        if (builtCompatible && !bookmarksOnly) {
+            layoutCurrentTitle();
+        }
+        if (currentId() != lastCurrentId && !dragging) {
             scrollToCurrent();
         }
         clampScroll();
         updateButtons();
     }
 
-    private void scrollToCurrent() {
+    private int currentId() {
         TrackInfo cur = radio().current();
-        lastCurrentId = cur == null ? -1 : cur.id();
+        return cur == null ? -1 : cur.id();
+    }
+
+    private void scrollToCurrent() {
+        lastCurrentId = currentId();
         int c = radio().cursor();
         if (c < scroll + 1 || c > scroll + listRows - 2) {
             scroll = c - 1;
@@ -210,8 +444,8 @@ public final class RadioScreen extends Screen {
     }
 
     private void clampScroll() {
-        int max = Math.max(0, radio().tracks().size() - listRows);
-        scroll = Math.max(0, Math.min(scroll, max));
+        scroll = Math.max(0, Math.min(scroll, radio().tracks().size() - listRows));
+        bookmarkScroll = Math.max(0, Math.min(bookmarkScroll, matches.size() - bookmarkRows));
     }
 
     @Override
@@ -220,11 +454,14 @@ public final class RadioScreen extends Screen {
         if (url != null) {
             url.tick();
         }
+        if (search != null) {
+            search.tick();
+        }
         updateButtons();
     }
 
     private void updateButtons() {
-        if (playBtn == null) {
+        if (!builtCompatible || bookmarksOnly || playBtn == null) {
             return;
         }
         boolean any = !radio().tracks().isEmpty();
@@ -249,12 +486,20 @@ public final class RadioScreen extends Screen {
 
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float partial) {
+        frameTime = Util.getMillis();
+        animateOpening(frameTime);
+        int panelColor = Math.round(96 + 96 * opening.value(frameTime)) << 24 | 0x101010;
+        if (builtCompatible) {
+            placePanels(frameTime, false);
+        }
         mouseYNow = mouseY;
         mouseXNow = mouseX;
         renderBackground(g);
-        int bottom = builtCompatible ? listTop + listRows * ROW_H + 6 : top + 120;
-        g.fill(left - 8, top - 8, left + panelW + 8, bottom, 0xC0101010);
-        g.drawCenteredString(font, title, width / 2, top, 0xFFFFFF);
+        int bottom = builtCompatible ? listTop + listRows * ROW_H + PANEL_BOTTOM_PAD : top + 120;
+        if (!bookmarksOnly) {
+            g.fill(left - 8, top - PANEL_TOP_PAD, left + panelW + 8, bottom, panelColor);
+            g.drawCenteredString(font, title, left + panelW / 2, top, 0xFFFFFF);
+        }
 
         if (!builtCompatible) {
             Component msg = radio().serverHasMod()
@@ -265,29 +510,111 @@ public final class RadioScreen extends Screen {
             return;
         }
 
-        renderNowPlaying(g);
-        renderNotice(g);
-        renderList(g, mouseX, mouseY);
+        if (!bookmarksOnly) {
+            renderNowPlaying(g);
+            renderList(g, mouseX, mouseY);
+        }
+        if (search != null) {
+            renderBookmarks(g, mouseX, mouseY, bottom, panelColor);
+        }
+        renderNotice(g, bookmarksOnly ? bottom - 16 : top + NOTICE_Y);
         super.render(g, mouseX, mouseY, partial);
         renderRowTooltip(g, mouseX, mouseY);
+        marquee.endFrame();
     }
 
-    /** Подсказки у ▶ и ✕ в строках списка — как у кнопок плеера. */
     private void renderRowTooltip(GuiGraphics g, int mx, int my) {
-        if (dragging || seeking || !inside(mx, my, left, listTop, panelW, listRows * ROW_H)) {
+        if (dragging || seeking) {
             return;
         }
-        int i = scroll + (my - listTop) / ROW_H;
-        if (i < 0 || i >= radio().tracks().size()) {
+        if (search != null && overBookmarks(mx, my)) {
+            bookmarkTooltip(g, mx, my);
             return;
         }
-        int y = listTop + (i - scroll) * ROW_H;
-        int px = left + panelW - 2 * (ROW_ICON + 3) + 1;
-        int rx = px + ROW_ICON + 3;
-        if (inside(mx, my, px, y + 1, ROW_ICON, ROW_ICON)) {
-            g.renderTooltip(font, Component.translatable("syrradio.screen.row_play"), mx, my);
-        } else if (inside(mx, my, rx, y + 1, ROW_ICON, ROW_ICON)) {
+        if (bookmarksOnly) {
+            return;
+        }
+        TrackInfo current = radio().current();
+        if (current != null && currentActions != null) {
+            if (currentActions.hit(mx, my, top + NOW_ACTION_Y, 0)) {
+                g.renderTooltip(font, bookmarkLabel(current.url()), mx, my);
+                return;
+            }
+            if (currentActions.hit(mx, my, top + NOW_ACTION_Y, 1)) {
+                g.renderTooltip(font, Component.translatable("syrradio.screen.row_copy"), mx, my);
+                return;
+            }
+        }
+        if (!inside(mx, my, left, listTop, panelW, listRows * ROW_H)) {
+            return;
+        }
+        int i = rowAt(my);
+        if (i < 0) {
+            return;
+        }
+        int y = rowY(i);
+        if (playerActions.hit(mx, my, y, 0)) {
             g.renderTooltip(font, Component.translatable("syrradio.screen.row_remove"), mx, my);
+        } else if (playerActions.hit(mx, my, y, 1)) {
+            g.renderTooltip(font, Component.translatable("syrradio.screen.row_play"), mx, my);
+        } else {
+            String link = radio().tracks().get(i).url();
+            if (!link.isBlank() && playerActions.hit(mx, my, y, 2)) {
+                g.renderTooltip(font, bookmarkLabel(link), mx, my);
+            } else if (!link.isBlank() && playerActions.hit(mx, my, y, 3)) {
+                g.renderTooltip(font, Component.translatable("syrradio.screen.row_copy"), mx, my);
+            }
+        }
+    }
+
+    private Component bookmarkLabel(String link) {
+        return Component.translatable(bookmarks.contains(link) ? "syrradio.screen.row_unbookmark" : "syrradio.screen.row_bookmark");
+    }
+
+    /** Иконки следуют за видимым текстом и не заходят под кнопку открытия закладок. */
+    private void layoutCurrentTitle() {
+        TrackInfo track = radio().current();
+        currentActions = null;
+        if (track == null) {
+            currentTitle = "";
+            return;
+        }
+        boolean hasLink = !track.url().isBlank();
+        int actionsWidth = TITLE_GAP + 2 * ROW_ACTION_W;
+        currentTitleWidth = panelW - METER_W - (hasLink ? 20 + TITLE_GAP + actionsWidth : 0);
+        currentTitle = track.displayName();
+        if (hasLink) {
+            int end = left + METER_W + Math.min(font.width(currentTitle), currentTitleWidth);
+            currentActions = new RowActions(end + actionsWidth);
+        }
+    }
+
+    /** Прокручивается только текст под мышью, кнопки строки остаются неподвижны. */
+    private void drawTitle(GuiGraphics g, String text, int x, int y, int width, int color, boolean interactive) {
+        int overflow = font.width(text) - width;
+        if (overflow <= 0) {
+            g.drawString(font, text, x, y, color);
+        } else if (interactive && !dragging && !seeking && inside(mouseXNow, mouseYNow, x, y - 2, width, ROW_H)) {
+            int shift = marquee.offset(text, x, y, overflow, frameTime);
+            g.enableScissor(x, y - 2, x + width, y + ROW_H - 2);
+            g.drawString(font, text, x - shift, y, color);
+            g.disableScissor();
+        } else {
+            String shortText = font.plainSubstrByWidth(text, width - font.width("…")) + "…";
+            g.drawString(font, shortText, x, y, color);
+        }
+    }
+
+    /** Индикатор воспроизведения. Фаза следует за позицией трека и замирает на паузе. */
+    private void drawMeter(GuiGraphics g, int y) {
+        boolean playing = showsPause() && radio().isStarted() && radio().isListening()
+            && radio().loadingPercent() < 0 && radio().positionMs() >= 0;
+        long pos = playing || radio().isPaused() ? radio().positionMs() : 0;
+        for (int i = 0; i < 3; i++) {
+            double phase = pos * (0.012 + i * 0.003) + i * 2.2;
+            int bar = 2 + (int) Math.round(3 + 2 * Math.sin(phase) + Math.sin(phase * 0.43));
+            int x = left + 3 * i;
+            g.fill(x, y + 8 - bar, x + 2, y + 8, playing ? 0xFF7CFF9E : 0xFF858585);
         }
     }
 
@@ -296,12 +623,18 @@ public final class RadioScreen extends Screen {
         TrackInfo cur = radio().current();
         if (cur == null) {
             String key = radio().tracks().isEmpty() ? "syrradio.screen.nothing" : "syrradio.screen.finished";
-            g.drawString(font, Component.translatable(key), left, y + 8, 0xAAAAAA);
+            g.drawWordWrap(font, Component.translatable(key), left, y + 1, panelW, 0xAAAAAA);
             return;
         }
-        g.drawString(font, font.plainSubstrByWidth(cur.displayName(), panelW), left, y, 0xFFFFFF);
+        drawMeter(g, y);
+        drawTitle(g, currentTitle, left + METER_W, y, currentTitleWidth, 0xFFFFFF, true);
+        if (currentActions != null) {
+            int actionY = top + NOW_ACTION_Y;
+            currentActions.draw(g, ICON_BOOKMARK, actionY, 0, mouseXNow, mouseYNow, cur.url(), CURRENT_ROW, 1);
+            currentActions.draw(g, ICON_COPY, actionY, 1, mouseXNow, mouseYNow, cur.url(), CURRENT_ROW, 1);
+        }
         Component by = Component.translatable("syrradio.screen.requested_by", cur.requestedBy(), sourceName(cur.source()));
-        g.drawString(font, by, left, y + 11, 0x909090);
+        g.drawString(font, font.plainSubstrByWidth(by.getString(), panelW), left, y + 11, 0x909090);
 
         int barY = top + BAR_Y;
         long pos = seeking ? seekMs : Math.max(0, Math.min(cur.durationMs(), radio().positionMs()));
@@ -319,10 +652,10 @@ public final class RadioScreen extends Screen {
             status = Component.translatable("syrradio.screen.muted_hint");
         } else if (seeking) {
             status = Component.literal(time(pos) + " / " + time(cur.durationMs()));
-        } else if (radio().isPaused()) {
-            status = Component.translatable("syrradio.screen.paused", time(pos), time(cur.durationMs()));
         } else if (cur.status() == TrackInfo.Status.FAILED) {
             status = Component.translatable("syrradio.screen.failed");
+        } else if (radio().isPaused()) {
+            status = Component.translatable("syrradio.screen.paused", time(pos), time(cur.durationMs()));
         } else if (!radio().isStarted()) {
             status = Component.translatable("syrradio.screen.preparing");
         } else if (radio().loadingPercent() >= 0) {
@@ -332,7 +665,7 @@ public final class RadioScreen extends Screen {
         } else {
             status = Component.literal(time(pos) + " / " + time(cur.durationMs()));
         }
-        g.drawString(font, status, left, top + STATUS_Y, 0xC0C0C0);
+        g.drawString(font, font.plainSubstrByWidth(status.getString(), panelW), left, top + STATUS_Y, 0xC0C0C0);
     }
 
     /** Кружок ползунка перемотки, 7×7. */
@@ -360,12 +693,29 @@ public final class RadioScreen extends Screen {
         return (long) (f * cur.durationMs());
     }
 
-    private void renderNotice(GuiGraphics g) {
+    private void renderNotice(GuiGraphics g, int y) {
         Component n = radio().notice();
-        if (n != null) {
+        int alpha = Math.round(255 * radio().noticeOpacity());
+        if (n != null && alpha > 3) {
+            int color = radio().noticeError() ? 0xFF7777 : 0x88DD88;
             g.drawString(font, Language.getInstance().getVisualOrder(font.substrByWidth(n, panelW)),
-                left, top + NOTICE_Y, radio().noticeError() ? 0xFF7777 : 0x88DD88);
+                left, y, alpha << 24 | color);
         }
+    }
+
+    private int rowY(int index) {
+        return listTop + (index - scroll) * ROW_H + queueMotion.offset(index, ROW_H, frameTime);
+    }
+
+    /** Проверяем реальные координаты в обратном порядке отрисовки, в том числе при сдвиге. */
+    private int rowAt(double my) {
+        for (int i = radio().tracks().size() - 1; i >= 0; i--) {
+            int y = rowY(i);
+            if (my >= y && my < y + ROW_H && queueMotion.appearance(i, frameTime) > 0) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private void renderList(GuiGraphics g, int mouseX, int mouseY) {
@@ -393,14 +743,24 @@ public final class RadioScreen extends Screen {
 
         int cursor = radio().cursor();
         int dragFrom = dragging ? indexOf(pressId) : -1;
-        g.enableScissor(left - 2, listTop, left + panelW + 2, listTop + listRows * ROW_H);
-        for (int row = 0; row < listRows; row++) {
-            int i = scroll + row;
-            if (i >= tracks.size()) {
-                break;
+        int dragTo = dragFrom < 0 ? -1 : dropIndex();
+        if (!dragging && frameTime < holdDropUntil) {
+            queueMotion.update(tracks, heldFrom, heldTo, frameTime);
+        } else {
+            queueMotion.update(tracks, dragFrom, dragTo, frameTime);
+        }
+        int listBottom = listTop + listRows * ROW_H;
+        g.enableScissor(left - 2, listTop, left + panelW + 2, listBottom);
+        for (int i = 0; i < tracks.size(); i++) {
+            int y = rowY(i);
+            if (i == dragFrom || y + ROW_H <= listTop || y >= listBottom) {
+                continue;
+            }
+            float appear = queueMotion.appearance(i, frameTime);
+            if (appear <= 0) {
+                continue;
             }
             TrackInfo t = tracks.get(i);
-            int y = listTop + row * ROW_H;
             boolean hover = !dragging && inside(mouseX, mouseY, left, y, panelW, ROW_H);
             if (i == cursor) {
                 g.fill(left - 2, y, left + panelW + 2, y + ROW_H, 0x3055CC77);
@@ -409,51 +769,188 @@ public final class RadioScreen extends Screen {
             }
             int color = t.status() == TrackInfo.Status.FAILED ? COLOR_FAILED
                 : i < cursor ? COLOR_PLAYED : i == cursor ? COLOR_CURRENT : COLOR_NEXT;
-            if (i == dragFrom) {
-                color = 0x505050;
+            if (appear < 1) {
+                int glow = Math.round(65 * (1 - appear));
+                g.fill(left - 2, y, left + panelW + 2, y + ROW_H, glow << 24 | 0x55CC77);
             }
-            renderRow(g, t, i, y, color, mouseX, mouseY, !dragging);
+            renderRow(g, t, queueMotion.destination(i), y, color, mouseX, mouseY, !dragging, appear);
         }
         g.disableScissor();
 
         if (dragging && dragFrom >= 0) {
-            int slot = dropSlot();
-            int lineY = listTop + (slot - scroll) * ROW_H - 1;
-            g.fill(left - 2, lineY, left + panelW + 2, lineY + 2, 0xFF55CC77);
-            // «Призрак» строки идёт за мышью, но не вылезает за рамки списка.
-            int y = Math.max(listTop, Math.min((int) mouseYNow - ROW_H / 2, listTop + (listRows - 1) * ROW_H));
+            // Рисуем поверх текста соседних строк, пока они раздвигаются.
+            int y = listTop + (dragTo - scroll) * ROW_H;
+            g.pose().pushPose();
+            g.pose().translate(0, 0, 20);
             g.fill(left - 2, y, left + panelW + 2, y + ROW_H, 0xFF303030);
-            renderRow(g, tracks.get(dragFrom), dragFrom, y, 0xFFFFFF, -1, -1, false);
+            g.fill(left - 3, y, left - 1, y + ROW_H, 0xFF55CC77);
+            renderRow(g, tracks.get(dragFrom), dragTo, y, 0xFFFFFF, -1, -1, false, 1);
+            g.pose().popPose();
         }
 
-        // Полоса прокрутки, если строк больше, чем видно.
-        if (tracks.size() > listRows) {
-            int trackH = listRows * ROW_H;
-            int thumbH = Math.max(8, trackH * listRows / tracks.size());
-            int thumbY = listTop + (trackH - thumbH) * scroll / Math.max(1, tracks.size() - listRows);
-            g.fill(left + panelW + 4, listTop, left + panelW + 6, listTop + trackH, 0x40FFFFFF);
-            g.fill(left + panelW + 4, thumbY, left + panelW + 6, thumbY + thumbH, 0xC0FFFFFF);
+        renderScrollbar(g, left + panelW, listTop, listRows, scroll, tracks.size());
+    }
+
+    // Справа налево. Один порядок для отрисовки, подсказок и кликов.
+    private enum BookmarkAction {
+        REMOVE(ICON_REMOVE, "row_unbookmark"),
+        END(ICON_ADD_END, "add_end"),
+        NEXT(ICON_ADD_NEXT, "add_next"),
+        COPY(ICON_COPY, "row_copy");
+
+        final int icon;
+        final String tooltip;
+
+        BookmarkAction(int icon, String key) {
+            this.icon = icon;
+            this.tooltip = "syrradio.screen." + key;
         }
     }
 
-    private void renderRow(GuiGraphics g, TrackInfo t, int i, int y, int color, int mouseX, int mouseY, boolean icons) {
-        String who = t.requestedBy();
-        int iconsW = 2 * (ROW_ICON + 3);
-        int whoX = left + panelW - iconsW - font.width(who) - 4;
+    private static final BookmarkAction[] BOOKMARK_ACTIONS = BookmarkAction.values();
+
+    private void renderBookmarks(GuiGraphics g, int mx, int my, int bottom, int panelColor) {
+        int right = bookmarkLeft + bookmarkW;
+        g.fill(bookmarkLeft - 8, top - PANEL_TOP_PAD, right + 8, bottom, panelColor);
+        g.drawString(font, Component.translatable("syrradio.screen.bookmarks_count", matches.size()),
+            bookmarkLeft, top, 0xFFFFFF);
+        if (matches.isEmpty()) {
+            String key = bookmarks.entries().isEmpty() ? "syrradio.screen.bookmarks_empty" : "syrradio.screen.no_matches";
+            g.drawString(font, Component.translatable(key), bookmarkLeft, bookmarkTop + 2, 0xAAAAAA);
+            return;
+        }
+        for (int row = 0; row < bookmarkRows && bookmarkScroll + row < matches.size(); row++) {
+            var bookmark = matches.get(bookmarkScroll + row);
+            int y = bookmarkTop + row * ROW_H;
+            if (!dragging && inside(mx, my, bookmarkLeft, y, bookmarkW, ROW_H)) {
+                g.fill(bookmarkLeft - 2, y, right + 2, y + ROW_H, 0x20FFFFFF);
+            }
+            if (bookmark.url().equals(savedLink) && frameTime - savedAt < 460) {
+                int alpha = Math.round(65 * (1 - RadioMotion.progress(frameTime - savedAt, 460)));
+                g.fill(bookmarkLeft - 2, y, right + 2, y + ROW_H, alpha << 24 | 0x55CC77);
+            }
+            drawTitle(g, bookmark.title(), bookmarkLeft, y + 2, bookmarkTitleWidth(), COLOR_NEXT, true);
+            for (var action : BOOKMARK_ACTIONS) {
+                bookmarkActions.draw(g, action.icon, y, action.ordinal(), mx, my, bookmark.url(), SAVED_ROW, 1);
+            }
+        }
+        renderScrollbar(g, right, bookmarkTop, bookmarkRows, bookmarkScroll, matches.size());
+    }
+
+    private int bookmarkTitleWidth() {
+        return bookmarkW - BOOKMARK_ACTIONS.length * ROW_ACTION_W - 4;
+    }
+
+    private boolean overBookmarks(double mx, double my) {
+        return inside(mx, my, bookmarkLeft, bookmarkTop, bookmarkW + 8, bookmarkRows * ROW_H);
+    }
+
+    private BookmarkAction bookmarkActionAt(double mx, double my, int row) {
+        int y = bookmarkTop + row * ROW_H;
+        for (var action : BOOKMARK_ACTIONS) {
+            if (bookmarkActions.hit(mx, my, y, action.ordinal())) {
+                return action;
+            }
+        }
+        return null;
+    }
+
+    private void bookmarkTooltip(GuiGraphics g, int mx, int my) {
+        int row = (my - bookmarkTop) / ROW_H;
+        if (bookmarkScroll + row >= matches.size()) {
+            return;
+        }
+        var action = bookmarkActionAt(mx, my, row);
+        if (action != null) {
+            g.renderTooltip(font, Component.translatable(action.tooltip), mx, my);
+        }
+    }
+
+    private void clickBookmark(double mx, double my) {
+        int row = (int) ((my - bookmarkTop) / ROW_H);
+        if (bookmarkScroll + row >= matches.size()) {
+            return;
+        }
+        var action = bookmarkActionAt(mx, my, row);
+        if (action == null) {
+            return;
+        }
+        String link = matches.get(bookmarkScroll + row).url();
+        switch (action) {
+            case REMOVE -> removeBookmark(link);
+            case END -> Net.toServer(new AddPacket(link, AddPacket.Position.END));
+            case NEXT -> Net.toServer(new AddPacket(link, AddPacket.Position.NEXT));
+            case COPY -> copyLink(link, SAVED_ROW);
+        }
+    }
+
+    private static void renderScrollbar(GuiGraphics g, int right, int y, int rows, int offset, int count) {
+        if (count > rows) {
+            int trackH = rows * ROW_H;
+            int thumbH = Math.max(8, trackH * rows / count);
+            int thumbY = y + (trackH - thumbH) * offset / (count - rows);
+            g.fill(right + 4, y, right + 6, y + trackH, 0x40FFFFFF);
+            g.fill(right + 4, thumbY, right + 6, thumbY + thumbH, 0xC0FFFFFF);
+        }
+    }
+
+    private void renderRow(GuiGraphics g, TrackInfo t, int i, int y, int color, int mouseX, int mouseY, boolean icons, float opacity) {
+        String who = font.plainSubstrByWidth(t.requestedBy(), panelW / 3);
+        int iconCount = t.url().isBlank() ? 2 : 4;
+        int whoX = left + panelW - iconCount * ROW_ACTION_W - font.width(who) - 4;
         String line = (i + 1) + ". " + t.displayName();
-        g.drawString(font, font.plainSubstrByWidth(line, whoX - left - 6), left, y + 2, color);
-        g.drawString(font, who, whoX, y + 2, 0x707070);
-        int px = left + panelW - iconsW + 1;
-        rowIcon(g, ICON_PLAY_SMALL, px, y + 1, icons && inside(mouseX, mouseY, px, y + 1, ROW_ICON, ROW_ICON));
-        int rx = px + ROW_ICON + 3;
-        rowIcon(g, ICON_REMOVE, rx, y + 1, icons && inside(mouseX, mouseY, rx, y + 1, ROW_ICON, ROW_ICON));
+        int alpha = Math.max(4, Math.round(255 * opacity)) << 24;
+        drawTitle(g, line, left, y + 2, whoX - left - 6, alpha | color, icons);
+        g.drawString(font, who, whoX, y + 2, alpha | 0x707070);
+        double mx = icons ? mouseX : -1;
+        if (!t.url().isBlank()) {
+            playerActions.draw(g, ICON_COPY, y, 3, mx, mouseY, t.url(), t.id(), opacity);
+            playerActions.draw(g, ICON_BOOKMARK, y, 2, mx, mouseY, t.url(), t.id(), opacity);
+        }
+        playerActions.draw(g, ICON_PLAY_SMALL, y, 1, mx, mouseY, t.url(), t.id(), opacity);
+        playerActions.draw(g, ICON_REMOVE, y, 0, mx, mouseY, t.url(), t.id(), opacity);
     }
 
-    private void rowIcon(GuiGraphics g, int icon, int x, int y, boolean hover) {
-        float c = hover ? 1f : 0.55f;
-        g.setColor(c, c, c, 1f);
-        g.blit(ICONS, x, y, ROW_ICON, ROW_ICON, icon * 16, 0, 16, 16, ICON_COUNT * 16, 16);
-        g.setColor(1f, 1f, 1f, 1f);
+    private final class RowActions {
+        private final int right;
+
+        RowActions(int right) {
+            this.right = right;
+        }
+
+        private int x(int fromRight) {
+            return right - (fromRight + 1) * ROW_ACTION_W + 1;
+        }
+
+        boolean hit(double mx, double my, int rowY, int fromRight) {
+            return inside(mx, my, x(fromRight), rowY + 1, ROW_ICON, ROW_ICON);
+        }
+
+        void draw(GuiGraphics g, int icon, int rowY, int fromRight, double mx, double my,
+                  String link, int row, float opacity) {
+            int x = x(fromRight);
+            int y = rowY + 1;
+            if (icon == ICON_COPY && row == copiedRow && link.equals(copiedLink) && frameTime - copiedAt < 950) {
+                for (int i = 0; i < 8; i++) {
+                    int cy = y + 7 - Math.abs(i - 2);
+                    g.fill(x + 1 + i, cy, x + 2 + i, cy + 2, 0xFF7CFF9E);
+                }
+                return;
+            }
+            boolean hover = hit(mx, my, rowY, fromRight);
+            if (icon == ICON_BOOKMARK && bookmarks.contains(link)) {
+                if (link.equals(savedLink) && frameTime - savedAt < 200) {
+                    float t = RadioMotion.progress(frameTime - savedAt, 200);
+                    y -= Math.round(2 * (float) Math.sin(Math.PI * t));
+                }
+                g.setColor(hover ? 0.75f : 0.45f, 1f, 0.6f, opacity);
+            } else {
+                float c = hover ? 1f : 0.55f;
+                g.setColor(c, c, c, opacity);
+            }
+            g.blit(ICONS, x, y, ROW_ICON, ROW_ICON, icon * 16, 0, 16, 16, ICON_COUNT * 16, 16);
+            g.setColor(1f, 1f, 1f, 1f);
+        }
     }
 
     private static Component sourceName(String id) {
@@ -474,20 +971,48 @@ public final class RadioScreen extends Screen {
     @Override
     public boolean mouseClicked(double mx, double my, int button) {
         if (builtCompatible && button == 0) {
-            if (overBar(mx, my)) {
+            if (search != null && overBookmarks(mx, my)) {
+                if (showBookmarks) {
+                    clickBookmark(mx, my);
+                }
+                return true;
+            }
+            if (!bookmarksOnly && overBar(mx, my)) {
                 seeking = true;
                 seekMs = seekAt(mx);
                 return true;
             }
-            if (clickClear(mx, my) || clickList(mx, my)) {
+            if (!bookmarksOnly && (clickNowPlaying(mx, my) || clickClear(mx, my) || clickList(mx, my))) {
                 return true;
             }
         }
-        return super.mouseClicked(mx, my, button);
+        boolean wasOpen = showBookmarks;
+        boolean handled = super.mouseClicked(mx, my, button);
+        // Minecraft после нажатия переводит фокус на уже заменённую кнопку.
+        if (wasOpen != showBookmarks) {
+            setFocused(showBookmarks ? search : url);
+        }
+        return handled;
     }
 
     private Component clearLabel() {
         return Component.translatable(clearArmed ? "syrradio.screen.clear_confirm" : "syrradio.screen.clear");
+    }
+
+    private boolean clickNowPlaying(double mx, double my) {
+        TrackInfo current = radio().current();
+        if (current == null || currentActions == null) {
+            return false;
+        }
+        if (currentActions.hit(mx, my, top + NOW_ACTION_Y, 0)) {
+            toggleBookmark(current);
+            return true;
+        }
+        if (currentActions.hit(mx, my, top + NOW_ACTION_Y, 1)) {
+            copyLink(current.url(), CURRENT_ROW);
+            return true;
+        }
+        return false;
     }
 
     private boolean clickClear(double mx, double my) {
@@ -512,20 +1037,20 @@ public final class RadioScreen extends Screen {
         if (!inside(mx, my, left, listTop, panelW, listRows * ROW_H)) {
             return false;
         }
-        int i = scroll + (int) ((my - listTop) / ROW_H);
-        List<TrackInfo> tracks = radio().tracks();
-        if (i < 0 || i >= tracks.size()) {
+        int i = rowAt(my);
+        if (i < 0) {
             return true;
         }
-        TrackInfo t = tracks.get(i);
-        int y = listTop + (i - scroll) * ROW_H;
-        int iconsW = 2 * (ROW_ICON + 3);
-        int px = left + panelW - iconsW + 1;
-        int rx = px + ROW_ICON + 3;
-        if (inside(mx, my, px, y + 1, ROW_ICON, ROW_ICON)) {
+        int y = rowY(i);
+        TrackInfo t = radio().tracks().get(i);
+        if (playerActions.hit(mx, my, y, 1)) {
             Net.toServer(new ControlPacket(ControlPacket.Action.PLAY, t.id()));
-        } else if (inside(mx, my, rx, y + 1, ROW_ICON, ROW_ICON)) {
+        } else if (playerActions.hit(mx, my, y, 0)) {
             Net.toServer(new RemovePacket(t.id()));
+        } else if (!t.url().isBlank() && playerActions.hit(mx, my, y, 2)) {
+            toggleBookmark(t);
+        } else if (!t.url().isBlank() && playerActions.hit(mx, my, y, 3)) {
+            copyLink(t.url(), t.id());
         } else {
             pressId = t.id();
             pressY = my;
@@ -569,9 +1094,12 @@ public final class RadioScreen extends Screen {
                 mouseYNow = my;
                 int from = indexOf(pressId);
                 if (from >= 0) {
-                    int slot = dropSlot();
-                    int to = slot > from ? slot - 1 : slot;
+                    int to = dropIndex();
                     if (to != from) {
+                        // Даём серверу время подтвердить порядок без рывка на прежнее место.
+                        heldFrom = from;
+                        heldTo = to;
+                        holdDropUntil = Util.getMillis() + 220;
                         Net.toServer(new MovePacket(pressId, to));
                     }
                 }
@@ -585,7 +1113,12 @@ public final class RadioScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mx, double my, double delta) {
-        if (builtCompatible && inside(mx, my, left, listTop, panelW + 8, listRows * ROW_H)) {
+        if (builtCompatible && search != null && overBookmarks(mx, my)) {
+            bookmarkScroll -= (int) Math.signum(delta);
+            clampScroll();
+            return true;
+        }
+        if (builtCompatible && !bookmarksOnly && inside(mx, my, left, listTop, panelW + 8, listRows * ROW_H)) {
             scroll -= (int) Math.signum(delta);
             clampScroll();
             return true;
@@ -593,19 +1126,20 @@ public final class RadioScreen extends Screen {
         return super.mouseScrolled(mx, my, delta);
     }
 
-    /** Между какими строками окажется трек, если отпустить сейчас: 0 — перед первой. */
-    private int dropSlot() {
-        int slot = scroll + (int) Math.round((mouseYNow - listTop) / ROW_H);
-        return Math.max(0, Math.min(slot, radio().tracks().size()));
+    private int dropIndex() {
+        int row = (int) Math.floor((mouseYNow - listTop) / ROW_H);
+        int visible = Math.max(0, Math.min(row, listRows - 1));
+        return Math.min(scroll + visible, radio().tracks().size() - 1);
     }
 
-    private int autoScrollTicker;
+    private long nextAutoScroll;
 
     /** Тащим к краю списка — он сам прокручивается. */
     private void autoScroll() {
-        if (++autoScrollTicker % 6 != 0) {
+        if (frameTime < nextAutoScroll) {
             return;
         }
+        nextAutoScroll = frameTime + 85;
         if (mouseYNow < listTop + 4) {
             scroll--;
         } else if (mouseYNow > listTop + listRows * ROW_H - 4) {
@@ -626,11 +1160,11 @@ public final class RadioScreen extends Screen {
 
     @Override
     public boolean keyPressed(int key, int scan, int mods) {
-        if (url != null && url.isFocused() && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
-            submit();
+        if (builtCompatible && url != null && url.isFocused() && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+            submit(AddPacket.Position.END);
             return true;
         }
-        if (ClientEvents.OPEN.matches(key, scan) && (url == null || !url.isFocused())) {
+        if (ClientEvents.OPEN.matches(key, scan) && !(getFocused() instanceof EditBox)) {
             onClose();
             return true;
         }
@@ -648,6 +1182,8 @@ public final class RadioScreen extends Screen {
     private static final class IconButton extends Button {
         private final IntSupplier icon;
         private final BooleanSupplier highlighted;
+        private final RadioMotion.Slide hover = new RadioMotion.Slide(105);
+        private long pressedAt = -1000;
 
         IconButton(int x, int y, IntSupplier icon, BooleanSupplier highlighted, OnPress onPress) {
             super(x, y, 20, 20, Component.empty(), onPress, DEFAULT_NARRATION);
@@ -656,8 +1192,25 @@ public final class RadioScreen extends Screen {
         }
 
         @Override
+        public void onPress() {
+            pressedAt = Util.getMillis();
+            super.onPress();
+        }
+
+        @Override
         protected void renderWidget(GuiGraphics g, int mouseX, int mouseY, float partial) {
+            long now = Util.getMillis();
+            hover.target(active && isHoveredOrFocused() ? 1 : 0, now);
+            float press = RadioMotion.progress(now - pressedAt, 145);
+            float scale = 1 - 0.10f * (float) Math.sin(Math.PI * press);
+            g.pose().pushPose();
+            g.pose().translate((getX() + 10) * (1 - scale), (getY() + 10) * (1 - scale), 0);
+            g.pose().scale(scale, scale, 1);
             super.renderWidget(g, mouseX, mouseY, partial);
+            int light = Math.round(60 * hover.value(now));
+            if (light > 0) {
+                g.fill(getX() + 1, getY() + 1, getX() + 19, getY() + 19, light << 24 | 0x9EFFB5);
+            }
             if (!active) {
                 g.setColor(0.45f, 0.45f, 0.45f, 1f);
             } else if (highlighted.getAsBoolean()) {
@@ -665,6 +1218,7 @@ public final class RadioScreen extends Screen {
             }
             g.blit(ICONS, getX() + 2, getY() + 2, 16, 16, icon.getAsInt() * 16, 0, 16, 16, ICON_COUNT * 16, 16);
             g.setColor(1f, 1f, 1f, 1f);
+            g.pose().popPose();
         }
     }
 

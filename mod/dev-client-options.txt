@@ -1,0 +1,9 @@
+enableVsync:false
+fov:0.5
+gamma:1.0
+renderDistance:6
+simulationDistance:6
+guiScale:3
+maxFps:260
+soundCategory_master:0.1038907284768212
+soundCategory_music:0.10959507042253522

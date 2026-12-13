@@ -1,7 +1,8 @@
 """Рисует иконки плеера: assets/syrradio/textures/gui/icons.png.
 
 Полоса 16x16-иконок слева направо: перемешать, назад, играть, пауза, вперёд,
-повтор, повтор трека, удалить, включить (маленький «играть» для строки списка).
+повтор, повтор трека, удалить, включить, копировать, закладка, добавление
+следующим, добавление в конец.
 Белые, на прозрачном фоне — цвет задаётся в игре.
 
     python3 tools/make_icons.py
@@ -12,7 +13,8 @@ from pathlib import Path
 from PIL import Image
 
 N = 16
-NAMES = ["shuffle", "prev", "play", "pause", "next", "repeat", "repeat_one", "remove", "play_small"]
+NAMES = ["shuffle", "prev", "play", "pause", "next", "repeat", "repeat_one", "remove",
+         "play_small", "copy", "bookmark", "add_next", "add_end"]
 img = Image.new("RGBA", (N * len(NAMES), N), (0, 0, 0, 0))
 WHITE = (255, 255, 255, 255)
 
@@ -107,6 +109,24 @@ for d in range(0, 8):
 # 8 — включить трек из списка: треугольник поменьше
 px, rect, tri, line = icon(8)
 tri((5, 3), (5, 13), (12, 8))
+
+# 9 — копировать: два листа
+px, rect, tri, line = icon(9)
+line(3, 10, 3, 2); line(3, 2, 10, 2); line(10, 2, 10, 4)
+line(6, 5, 13, 5); line(13, 5, 13, 13); line(13, 13, 6, 13); line(6, 13, 6, 5)
+
+# 10 — закладка
+px, rect, tri, line = icon(10)
+line(4, 2, 11, 2); line(4, 2, 4, 13); line(11, 2, 11, 13)
+line(4, 13, 8, 9); line(8, 9, 11, 13)
+
+# 11 и 12 — плюс сверху для следующего трека, снизу для конца очереди
+for index, plus_y, long_y in ((11, 1, 11), (12, 9, 3)):
+    px, rect, tri, line = icon(index)
+    for y in (3, 7, 11):
+        rect(1, y, 14 if y == long_y else 6, y + 1)
+    rect(9, plus_y + 2, 14, plus_y + 3)
+    rect(11, plus_y, 12, plus_y + 5)
 
 out = Path(__file__).resolve().parent.parent / "src/main/resources/assets/syrradio/textures/gui/icons.png"
 img.save(out)
